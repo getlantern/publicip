@@ -2,9 +2,13 @@ package publicip
 
 import (
 	"context"
+	"crypto/tls"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestHTTPMethod_UsesSuppliedClient(t *testing.T) {
@@ -77,3 +81,89 @@ func TestHTTPMethod_NilClientWithLabelDropsLabel(t *testing.T) {
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestHTTPMethod_CancelledDialDoesNotLeaveH2ConnOpen(t *testing.T) {
+	accepted := make(chan struct{})
+	closed := make(chan struct{})
+	var acceptedOnce, closedOnce sync.Once
+	var proto string
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("203.0.113.42"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.ConnState = func(c net.Conn, s http.ConnState) {
+		switch s {
+		case http.StateNew:
+			acceptedOnce.Do(func() { close(accepted) })
+		case http.StateClosed:
+			closedOnce.Do(func() {
+				if tc, ok := c.(*tls.Conn); ok {
+					proto = tc.ConnectionState().NegotiatedProtocol
+				}
+				close(closed)
+			})
+		}
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	tr := newTransport(50 * time.Millisecond)
+	tr.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	tr.ForceAttemptHTTP2 = true
+	dialing := make(chan struct{})
+	release := make(chan struct{})
+	var dialingOnce sync.Once
+	tr.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+		dialingOnce.Do(func() { close(dialing) })
+		<-release
+		return (&net.Dialer{}).DialContext(context.Background(), network, addr)
+	}
+
+	original := httpClient.Transport
+	httpClient.Transport = tr
+	t.Cleanup(func() { httpClient.Transport = original })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() {
+		_, _, err := NewHTTP(srv.URL, FormatPlainText).Detect(ctx)
+		errc <- err
+	}()
+
+	select {
+	case <-dialing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("request never started dialing")
+	}
+	cancel()
+	if err := <-errc; err == nil {
+		t.Fatal("Detect succeeded; want it to fail because its context was cancelled mid-dial")
+	}
+
+	close(release)
+	select {
+	case <-accepted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("server never accepted the connection")
+	}
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("server never saw the connection close after the request was cancelled mid-dial")
+	}
+	// HTTP/1 closes such a connection regardless of IdleConnTimeout.
+	if proto != "h2" {
+		t.Fatalf("negotiated protocol = %q; want h2", proto)
+	}
+}
+
+func TestHTTPClient_SetsIdleConnTimeout(t *testing.T) {
+	tr, ok := httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("httpClient.Transport is %T; want *http.Transport", httpClient.Transport)
+	}
+	if tr.IdleConnTimeout != idleConnTimeout || tr.IdleConnTimeout <= 0 {
+		t.Errorf("IdleConnTimeout = %v; want %v", tr.IdleConnTimeout, idleConnTimeout)
+	}
+}

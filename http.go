@@ -13,13 +13,21 @@ import (
 
 // Shared HTTP client — no keep-alive (saves sockets on Android),
 // short TLS handshake timeout, small response limit.
-var httpClient = &http.Client{
-	Transport: &http.Transport{
+var httpClient = &http.Client{Transport: newTransport(idleConnTimeout)}
+
+// idleConnTimeout bounds how long an HTTP/2 connection that never carried a
+// request (its request was cancelled while dialing) stays open;
+// DisableKeepAlives does not close those.
+const idleConnTimeout = 5 * time.Second
+
+func newTransport(idleTimeout time.Duration) *http.Transport {
+	return &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: 4 * time.Second,
 		MaxIdleConns:        0,
-	},
+		IdleConnTimeout:     idleTimeout,
+	}
 }
 
 // ResponseFormat specifies how to parse the HTTP response.
@@ -61,6 +69,10 @@ func NewHTTP(url string, format ResponseFormat) Method {
 // transports that egress from a different host (HTTP proxies, VPNs,
 // SOCKS) will report the egress IP instead. The caller chooses
 // transport, the caller owns the IP semantics.
+//
+// The caller also owns the connection lifetime of client: requests cancelled
+// while dialing can leave HTTP/2 connections open unless its transport sets
+// IdleConnTimeout.
 //
 // label distinguishes this method from a direct one targeting the same
 // URL in consensus output (e.g. "fronted"). label is ignored when
